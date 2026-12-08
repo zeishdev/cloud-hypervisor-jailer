@@ -365,13 +365,15 @@ fn collect_private_entries(
     let st = fsfd::stat(&handle)?;
     let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
     syscall_ok(unsafe { libc::fstatfs(handle.as_raw_fd(), &mut filesystem) }).context("fstatfs")?;
-    if [
-        libc::SYSFS_MAGIC,
-        libc::PROC_SUPER_MAGIC,
-        libc::CGROUP2_SUPER_MAGIC,
+    // f_type and the magic constants differ in signedness between libcs.
+    #[allow(clippy::unnecessary_cast)]
+    let kernel_filesystem = [
+        libc::SYSFS_MAGIC as u64,
+        libc::PROC_SUPER_MAGIC as u64,
+        libc::CGROUP2_SUPER_MAGIC as u64,
     ]
-    .contains(&filesystem.f_type)
-    {
+    .contains(&(filesystem.f_type as u64));
+    if kernel_filesystem {
         bail!(
             "owned source is on a kernel filesystem: {}",
             described.display()
