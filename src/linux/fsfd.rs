@@ -31,6 +31,9 @@ fn owned(fd: i64) -> std::io::Result<OwnedFd> {
 
 /// Open an `O_PATH` handle for a canonical host path, refusing any symlink.
 pub(super) fn open_no_symlinks(path: &Path) -> Result<OwnedFd> {
+    if !path.is_absolute() {
+        bail!("expected absolute path, got {}", path.display());
+    }
     let how = OpenHow {
         flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
         mode: 0,
@@ -47,7 +50,53 @@ pub(super) fn open_no_symlinks(path: &Path) -> Result<OwnedFd> {
             std::mem::size_of::<OpenHow>(),
         )
     };
-    owned(fd).with_context(|| format!("open {}", path.display()))
+    match owned(fd) {
+        Ok(fd) => Ok(fd),
+        // Systemd unit filters (e.g. RestrictSUIDSGID) can stub openat2 with ENOSYS;
+        // fall back to a component-by-component openat(O_NOFOLLOW) traversal from /.
+        Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => open_no_symlinks_walk(path),
+        Err(err) => Err(err).with_context(|| format!("open {}", path.display())),
+    }
+}
+
+fn open_no_symlinks_walk(path: &Path) -> Result<OwnedFd> {
+    if !path.is_absolute() {
+        bail!("expected absolute path, got {}", path.display());
+    }
+    let mut current: Option<OwnedFd> = None;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {
+                let root = open_at(
+                    libc::AT_FDCWD,
+                    c"/",
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
+                    0,
+                )
+                .with_context(|| format!("open {}", path.display()))?;
+                current = Some(root);
+            }
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                let dir = current
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing root handle for {}", path.display()))?;
+                let c = c_name(name)?;
+                let next = open_at(dir.as_raw_fd(), &c, libc::O_PATH | libc::O_NOFOLLOW, 0)
+                    .with_context(|| format!("open {}", path.display()))?;
+                // On Linux O_PATH | O_NOFOLLOW opens a symlink inode instead of
+                // returning ELOOP, so reject symlinks explicitly to match openat2.
+                if kind(&stat(&next)?) == libc::S_IFLNK {
+                    bail!("refusing symlink in {}", path.display());
+                }
+                current = Some(next);
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                bail!("unsafe path component in {}", path.display());
+            }
+        }
+    }
+    current.ok_or_else(|| anyhow::anyhow!("empty path {}", path.display()))
 }
 
 pub(super) fn open_at(dir: RawFd, name: &CStr, flags: i32, mode: u32) -> std::io::Result<OwnedFd> {
@@ -138,4 +187,46 @@ pub(super) fn create_new(dir: &OwnedFd, name: &CStr, mode: u32) -> Result<File> 
     )
     .with_context(|| format!("create {}", name.to_string_lossy()))?;
     Ok(File::from(fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn open_no_symlinks_walk_opens_real_file_and_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a/b");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("file.txt");
+        fs::write(&file, b"ok").unwrap();
+
+        let dir_fd = open_no_symlinks_walk(&nested).unwrap();
+        assert_eq!(kind(&stat(&dir_fd).unwrap()), libc::S_IFDIR);
+        let file_fd = open_no_symlinks_walk(&file).unwrap();
+        assert_eq!(kind(&stat(&file_fd).unwrap()), libc::S_IFREG);
+    }
+
+    #[test]
+    fn open_no_symlinks_walk_rejects_symlinks_and_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let file = real.join("target");
+        fs::write(&file, b"secret").unwrap();
+
+        let link_dir = dir.path().join("linkdir");
+        symlink(&real, &link_dir).unwrap();
+        assert!(open_no_symlinks_walk(&link_dir.join("target")).is_err());
+
+        let link_file = dir.path().join("linkfile");
+        symlink(&file, &link_file).unwrap();
+        assert!(open_no_symlinks_walk(&link_file).is_err());
+
+        assert!(open_no_symlinks_walk(Path::new("relative/path")).is_err());
+        assert!(open_no_symlinks_walk(&real.join("../real/target")).is_err());
+    }
 }
