@@ -20,6 +20,8 @@ JSON manifest -> manifest validation -> Linux launch workflow
 - `src/linux/jail.rs` stages the root, applies declared bind mounts, resolves
   allow-listed VFIO character identities, performs `pivot_root`, and creates
   only the KVM/TUN/entropy/userfaultfd and declared VFIO nodes required by CH.
+- `src/linux/fsfd.rs` resolves and mutates paths through file descriptors.
+- `src/linux/idmap.rs` mounts shared sources without changing their inodes.
 - `src/linux/cgroup.rs` owns cgroup-v2 discovery, controller delegation through
   `cgroup.subtree_control`, limit writes, and process attachment.
 - `src/linux/process.rs` owns namespaces, resource limits, descriptor and
@@ -62,8 +64,5 @@ Intentional differences:
 
 ## Remaining hardening work
 
-Before production enablement, add privileged integration coverage on real KVM
-hosts for mount rollback, cgroup-controller delegation under the deployed
-parent hierarchy, network namespace/TAP behavior, and recovery cleanup. Also
-replace path-based mount setup with file-descriptor-based, no-symlink
-resolution if the jailer ever accepts paths from a less-trusted component.
+Not covered yet: no user namespace around the VMM, and controller delegation writes `cgroup.subtree_control` from the cgroup root
+down without regard to systemd. VFIO passthrough has not run on hardware.

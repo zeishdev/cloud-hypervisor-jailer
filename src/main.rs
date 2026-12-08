@@ -15,6 +15,7 @@ use manifest::Manifest;
 
 #[derive(Parser, Debug)]
 #[command(name = "cloud-hypervisor-jailer")]
+#[command(version)]
 #[command(about = "Validate and launch a Cloud Hypervisor sandbox")]
 struct Args {
     #[command(subcommand)]
@@ -60,5 +61,19 @@ fn launch(manifest: &Manifest) -> Result<()> {
     {
         let _ = manifest;
         anyhow::bail!("cloud-hypervisor-jailer launch is supported only on Linux")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn cli_reports_crate_version() {
+        let cmd = Args::command();
+        assert_eq!(cmd.get_version(), Some(env!("CARGO_PKG_VERSION")));
+        let err = Args::try_parse_from(["cloud-hypervisor-jailer", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
     }
 }

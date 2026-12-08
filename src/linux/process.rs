@@ -29,14 +29,23 @@ macro_rules! set_limit {
 
 pub(super) fn apply_limits(limits: &ResourceLimits) -> Result<()> {
     set_limit!(libc::RLIMIT_NOFILE, limits.no_file)?;
+    // A crashing VMM must not dump guest memory to disk.
+    set_limit!(libc::RLIMIT_CORE, 0)?;
     if let Some(file_size) = limits.file_size {
         set_limit!(libc::RLIMIT_FSIZE, file_size)?;
+    }
+    if let Some(mem_lock) = limits.mem_lock {
+        set_limit!(libc::RLIMIT_MEMLOCK, mem_lock)?;
     }
     Ok(())
 }
 
 pub(super) fn join_network_namespace(fd: i32) -> Result<()> {
     syscall_ok(unsafe { libc::setns(fd, libc::CLONE_NEWNET) }).context("join network namespace")
+}
+
+pub(super) fn create_network_namespace() -> Result<()> {
+    syscall_ok(unsafe { libc::unshare(libc::CLONE_NEWNET) }).context("create network namespace")
 }
 
 pub(super) fn enter_pid_namespace() -> Result<i32> {
@@ -72,6 +81,39 @@ pub(super) fn drop_privileges(uid: u32, gid: u32) -> Result<()> {
         .context("clear supplementary groups")?;
     syscall_ok(unsafe { libc::setgid(gid) }).context("setgid")?;
     syscall_ok(unsafe { libc::setuid(uid) }).context("setuid")
+}
+
+/// Fail closed if any privilege survived the drop.
+pub(super) fn verify_privileges_dropped(uid: u32, gid: u32) -> Result<()> {
+    let (mut real, mut effective, mut saved) = (0, 0, 0);
+    syscall_ok(unsafe { libc::getresuid(&mut real, &mut effective, &mut saved) })
+        .context("getresuid")?;
+    if [real, effective, saved] != [uid; 3] {
+        bail!("user identity was not dropped");
+    }
+    syscall_ok(unsafe { libc::getresgid(&mut real, &mut effective, &mut saved) })
+        .context("getresgid")?;
+    if [real, effective, saved] != [gid; 3] {
+        bail!("group identity was not dropped");
+    }
+    if unsafe { libc::setuid(0) } == 0 {
+        bail!("regained root after dropping privileges");
+    }
+    // _LINUX_CAPABILITY_VERSION_3 header and its two data words.
+    let mut header = [0x2008_0522_u32, 0];
+    let mut data = [0_u32; 6];
+    syscall_ok(unsafe {
+        libc::syscall(libc::SYS_capget, header.as_mut_ptr(), data.as_mut_ptr()) as i32
+    })
+    .context("capget")?;
+    // data is {effective, permitted, inheritable} twice.
+    if [data[0], data[1], data[3], data[4]] != [0; 4] {
+        bail!("capabilities survived the privilege drop");
+    }
+    if unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } != 1 {
+        bail!("no-new-privileges is not set");
+    }
+    Ok(())
 }
 
 pub(super) fn sanitize_process() -> Result<()> {

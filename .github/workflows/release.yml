@@ -54,5 +54,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
+            --prerelease \
             ./*.tar.gz \
             ./*.tar.gz.sha256

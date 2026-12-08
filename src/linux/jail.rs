@@ -1,52 +1,78 @@
 //! Filesystem, mount, pivot-root, and device setup.
 
 use std::env;
-use std::ffi::CString;
-use std::fs::{self, OpenOptions};
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::manifest::{Device, Manifest, Mount};
+use crate::manifest::{Access, DEVICE_NODE_DIR, Device, Manifest, Mount};
 
 use super::util::{c_path, syscall_ok};
+use super::{fsfd, idmap};
 
+/// Create a brand new jail root. An existing root is refused: a previous VMM
+/// may have written into it.
 pub(super) fn prepare_root(manifest: &Manifest) -> Result<()> {
-    fs::create_dir_all(&manifest.root).context("create jail root")?;
-    fs::set_permissions(&manifest.root, fs::Permissions::from_mode(0o711))
-        .context("restrict jail root")?;
+    let parent = manifest.root.parent().context("jail root has no parent")?;
+    fs::create_dir_all(parent).context("create jail root parent")?;
+    let metadata = fs::metadata(parent).context("stat jail root parent")?;
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        bail!(
+            "jail root parent must be root-owned and not group or world writable: {}",
+            parent.display()
+        );
+    }
+    fs::create_dir(&manifest.root)
+        .with_context(|| format!("create new jail root {}", manifest.root.display()))?;
+    let root = fsfd::open_no_symlinks(&fs::canonicalize(&manifest.root)?)?;
+    fsfd::chmod(&root, 0o711).context("restrict jail root")?;
+
     let executable =
         fs::canonicalize(&manifest.exec_file).context("canonicalize cloud-hypervisor")?;
     if !executable.is_file() {
         bail!("cloud-hypervisor executable is not a regular file");
     }
-    let target = manifest.root.join("cloud-hypervisor");
-    fs::copy(executable, &target).context("copy cloud-hypervisor into jail")?;
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o500))
-        .context("restrict cloud-hypervisor binary")?;
-    chown_path(&target, manifest.uid, manifest.gid)?;
+    let mut source = File::open(executable).context("open cloud-hypervisor")?;
+    let mut target = fsfd::create_new(&root, c"cloud-hypervisor", 0o500)?;
+    io::copy(&mut source, &mut target).context("copy cloud-hypervisor into jail")?;
+    fsfd::chmod(&target, 0o500).context("restrict cloud-hypervisor binary")?;
+    fsfd::chown(&target, manifest.uid, manifest.gid)?;
 
-    let api_socket_parent = manifest
-        .root
-        .join(&manifest.api_socket.0)
+    // The only directory of the root the VMM may write.
+    let parent = manifest
+        .api_socket
+        .0
         .parent()
-        .context("API socket has no parent")?
-        .to_path_buf();
-    fs::create_dir_all(&api_socket_parent).context("create API socket parent")?;
-    chown_path(&api_socket_parent, manifest.uid, manifest.gid)
+        .context("API socket has no parent")?;
+    let run = fsfd::mkdirs_beneath(&root, parent).context("create API socket parent")?;
+    fsfd::chmod(&run, 0o700)?;
+    fsfd::chown(&run, manifest.uid, manifest.gid)
 }
 
-pub(super) fn enter_mount_namespace() -> Result<()> {
-    syscall_ok(unsafe { libc::unshare(libc::CLONE_NEWNS) }).context("create mount namespace")?;
+pub(super) fn enter_namespaces() -> Result<()> {
+    syscall_ok(unsafe {
+        libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS)
+    })
+    .context("create mount, IPC and UTS namespaces")?;
     mount_call(None, Path::new("/"), libc::MS_PRIVATE | libc::MS_REC)
 }
 
 pub(super) fn mount_resources(manifest: &Manifest) -> Result<()> {
-    for mount in &manifest.mounts {
-        bind_mount(&manifest.root, mount, manifest.uid, manifest.gid)?;
+    let root = fsfd::open_no_symlinks(&fs::canonicalize(&manifest.root)?)?;
+    for (index, mount) in manifest.mounts.iter().enumerate() {
+        bind_mount(&root, index, mount, manifest.uid, manifest.gid).with_context(|| {
+            format!(
+                "mount {} at {}",
+                mount.source.display(),
+                mount.destination.0.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -70,7 +96,23 @@ pub(super) fn resolve_devices(manifest: &Manifest) -> Result<Vec<ResolvedDevice>
         .collect::<Result<Vec<_>>>()
 }
 
-const USERFAULTFD_PATH: &str = "/dev/userfaultfd";
+/// The devices every Cloud Hypervisor needs, by their stable ABI numbers.
+/// `/dev/urandom` feeds its default virtio-rng device; guest workloads never
+/// receive the host `/dev` tree.
+pub(super) fn base_devices() -> Vec<ResolvedDevice> {
+    [
+        ("dev/kvm", 10, 232),
+        ("dev/net/tun", 10, 200),
+        ("dev/urandom", 1, 9),
+    ]
+    .into_iter()
+    .map(|(path, major, minor)| ResolvedDevice {
+        destination: PathBuf::from(path),
+        major,
+        minor,
+    })
+    .collect()
+}
 
 /// Resolve the host `/dev/userfaultfd` identity before pivot, if the node
 /// has one. Cloud Hypervisor OnDemand restore tries this device first, then
@@ -78,16 +120,21 @@ const USERFAULTFD_PATH: &str = "/dev/userfaultfd";
 /// jail (owned by the unprivileged VMM) is the narrow grant upstream
 /// recommends, instead of `vm.unprivileged_userfaultfd=1` for every process.
 pub(super) fn resolve_userfaultfd() -> Result<Option<ResolvedDevice>> {
-    match fs::symlink_metadata(USERFAULTFD_PATH) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).context("stat /dev/userfaultfd"),
+    host_character_device("dev/userfaultfd")
+}
+
+fn host_character_device(path: &str) -> Result<Option<ResolvedDevice>> {
+    let host = Path::new("/").join(path);
+    match fs::symlink_metadata(&host) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("stat {}", host.display())),
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_char_device() {
-                bail!("/dev/userfaultfd is not a character device");
+            if !metadata.file_type().is_char_device() {
+                bail!("{} is not a character device", host.display());
             }
             let device_id = metadata.rdev();
             Ok(Some(ResolvedDevice {
-                destination: std::path::PathBuf::from("dev/userfaultfd"),
+                destination: PathBuf::from(path),
                 major: libc::major(device_id) as u32,
                 minor: libc::minor(device_id) as u32,
             }))
@@ -122,6 +169,11 @@ fn resolve_device(device: &Device) -> Result<ResolvedDevice> {
 
 pub(super) fn pivot_into_jail(root: &Path) -> Result<()> {
     mount_call(Some(root), root, libc::MS_BIND | libc::MS_REC)?;
+    mount_call(
+        None,
+        root,
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID,
+    )?;
     env::set_current_dir(root).context("enter jail root")?;
     fs::create_dir("old_root").context("create old root")?;
     let dot = CString::new(".")?;
@@ -137,134 +189,261 @@ pub(super) fn pivot_into_jail(root: &Path) -> Result<()> {
     syscall_ok(unsafe { libc::rmdir(old_root.as_ptr()) }).context("remove old root")
 }
 
-pub(super) fn create_device_nodes(
+/// Create each resolved device inside the jail, owned by the VMM.
+pub(super) fn create_device_nodes<'a>(
     uid: u32,
     gid: u32,
-    devices: &[ResolvedDevice],
-    userfaultfd: Option<&ResolvedDevice>,
+    devices: impl Iterator<Item = &'a ResolvedDevice>,
 ) -> Result<()> {
-    fs::create_dir_all("/dev/net").context("create jailed dev directory")?;
-    if !devices.is_empty() {
-        fs::create_dir_all("/dev/vfio").context("create jailed VFIO directory")?;
-    }
-    create_character_device(Path::new("/dev/kvm"), 10, 232)?;
-    create_character_device(Path::new("/dev/net/tun"), 10, 200)?;
-    // Cloud Hypervisor's default virtio-rng device reads from /dev/urandom.
-    // Expose only this non-blocking entropy device; guest workloads never
-    // receive the host /dev filesystem.
-    create_character_device(Path::new("/dev/urandom"), 1, 9)?;
-    if let Some(device) = userfaultfd {
-        create_character_device(Path::new("/dev/userfaultfd"), device.major, device.minor)
-            .context("create jailed /dev/userfaultfd")?;
-        chown_path(Path::new("/dev/userfaultfd"), uid, gid)
-            .context("chown jailed /dev/userfaultfd")?;
-    }
     for device in devices {
         let destination = Path::new("/").join(&device.destination);
+        let parent = destination.parent().context("device has no parent")?;
+        for directory in [Path::new("/dev"), parent] {
+            if !directory.exists() {
+                fs::create_dir(directory)
+                    .with_context(|| format!("create {}", directory.display()))?;
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o755))
+                    .with_context(|| format!("chmod {}", directory.display()))?;
+            }
+        }
         create_character_device(&destination, device.major, device.minor)
             .with_context(|| format!("create jailed device {}", destination.display()))?;
         chown_path(&destination, uid, gid)
             .with_context(|| format!("chown jailed device {}", destination.display()))?;
     }
-    for path in [
-        Path::new("/"),
-        Path::new("/dev/kvm"),
-        Path::new("/dev/net/tun"),
-        Path::new("/dev/urandom"),
-    ] {
-        chown_path(path, uid, gid).with_context(|| format!("chown {}", path.display()))?;
-    }
+    // "/" stays root-owned, so the VMM cannot replace the PID file or the
+    // directories the host orchestrator reaches into.
     Ok(())
 }
 
-fn bind_mount(root: &Path, mount: &Mount, uid: u32, gid: u32) -> Result<()> {
-    let source_meta = fs::symlink_metadata(&mount.source)
-        .with_context(|| format!("stat mount source {}", mount.source.display()))?;
-    if source_meta.file_type().is_symlink() {
-        bail!(
-            "mount source must not be a symlink: {}",
-            mount.source.display()
+/// A procfs listing only the caller's PID namespace and no kernel tunables.
+pub(super) fn mount_procfs() -> Result<()> {
+    fs::create_dir("/proc").context("create /proc")?;
+    fs::set_permissions("/proc", fs::Permissions::from_mode(0o555)).context("chmod /proc")?;
+    syscall_ok(unsafe {
+        libc::mount(
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            c"subset=pid".as_ptr().cast(),
         )
-    }
-    let source = fs::canonicalize(&mount.source)
-        .with_context(|| format!("canonicalize mount source {}", mount.source.display()))?;
-    let destination = root.join(&mount.destination.0);
-    let parent = destination
-        .parent()
-        .context("mount destination has no parent")?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("create mount destination parent {}", parent.display()))?;
-    if source_meta.is_dir() {
-        fs::create_dir_all(&destination)
-            .with_context(|| format!("create mount destination {}", destination.display()))?;
-    } else {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&destination)
-            .with_context(|| format!("create mount destination {}", destination.display()))?;
-    }
-    let recursive = if source_meta.is_dir() {
-        libc::MS_REC
-    } else {
-        0
-    };
-    mount_call(Some(&source), &destination, libc::MS_BIND | recursive)?;
-    grant_vmm_access(
-        &destination,
-        source_meta.is_dir(),
-        mount.read_only,
-        uid,
-        gid,
-    )?;
-    if mount.read_only {
-        mount_call(
-            None,
-            &destination,
-            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | recursive,
-        )?;
-    }
-    Ok(())
+    })
+    .context("mount procfs")
 }
 
-// Mounted artifacts are private to this machine but arrive from machined as
-// root-owned 0600 files. Cloud Hypervisor executes as the unprivileged jail
-// identity, so establish that identity's least-privilege access before a
-// read-only mount is remounted and before privileges are dropped. A bind mount
-// shares inode metadata with its source; this is safe because manifest sources
-// are per-machine staged artifacts below machined's private artifact root.
-fn grant_vmm_access(
-    destination: &Path,
-    is_directory: bool,
-    read_only: bool,
+fn bind_mount(root: &OwnedFd, index: usize, mount: &Mount, uid: u32, gid: u32) -> Result<()> {
+    let metadata = fs::symlink_metadata(&mount.source).context("stat mount source")?;
+    // /sys/bus/pci/devices/<address> is a kernel-maintained symlink.
+    if metadata.file_type().is_symlink() && mount.access != Access::Host {
+        bail!("mount source must not be a symlink");
+    }
+    let source_path = fs::canonicalize(&mount.source).context("canonicalize mount source")?;
+    let source = fsfd::open_no_symlinks(&source_path)?;
+    let source_stat = fsfd::stat(&source)?;
+    let is_directory = fsfd::kind(&source_stat) == libc::S_IFDIR;
+
+    let destination = &mount.destination.0;
+    let name = fsfd::c_name(destination.file_name().context("destination has no name")?)?;
+    let parent = fsfd::mkdirs_beneath(root, destination.parent().unwrap_or(Path::new("")))?;
+    if is_directory {
+        fsfd::mkdirs_beneath(&parent, Path::new(OsStr::from_bytes(name.as_bytes())))?;
+    } else if let Err(err) = fsfd::open_at(parent.as_raw_fd(), &name, libc::O_PATH, 0) {
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(err).context("inspect mount destination");
+        }
+        fsfd::create_new(&parent, &name, 0o600)?;
+    }
+    let target = fsfd::open_entry(parent.as_raw_fd(), &name)?;
+    let target_kind = fsfd::kind(&fsfd::stat(&target)?);
+    if target_kind
+        != if is_directory {
+            libc::S_IFDIR
+        } else {
+            libc::S_IFREG
+        }
+    {
+        bail!("mount destination has the wrong type");
+    }
+
+    let mut flags = libc::MS_NOSUID | libc::MS_NOEXEC;
+    if mount.read_only {
+        flags |= libc::MS_RDONLY;
+    }
+    match (mount.access, fsfd::kind(&source_stat)) {
+        (Access::Owned, libc::S_IFREG | libc::S_IFDIR) => {
+            grant_ownership(&source, mount.read_only, uid, gid)?;
+            // Directories may receive block device nodes at runtime (volume
+            // attach), so only single files are mounted nodev.
+            if !is_directory {
+                flags |= libc::MS_NODEV;
+            }
+            bind(
+                &fsfd::proc_path(&source),
+                &parent,
+                &name,
+                is_directory,
+                flags,
+            )
+        }
+        (Access::Shared, libc::S_IFREG | libc::S_IFDIR) => idmap::bind(
+            source.as_raw_fd(),
+            target.as_raw_fd(),
+            (source_stat.st_uid, uid),
+            (source_stat.st_gid, gid),
+        ),
+        (Access::Shared, libc::S_IFBLK) => {
+            let node = private_block_node(root, index, source_stat.st_rdev, mount, uid, gid)?;
+            bind(&fsfd::proc_path(&node), &parent, &name, false, flags)
+        }
+        (Access::Host, libc::S_IFREG | libc::S_IFDIR) => bind(
+            &fsfd::proc_path(&source),
+            &parent,
+            &name,
+            is_directory,
+            flags | libc::MS_NODEV,
+        ),
+        _ => bail!("source file type is not allowed for this access mode"),
+    }
+}
+
+fn bind(
+    source: &Path,
+    parent: &OwnedFd,
+    name: &CStr,
+    recursive: bool,
+    flags: libc::c_ulong,
+) -> Result<()> {
+    let recursive = if recursive { libc::MS_REC } else { 0 };
+    let target = fsfd::open_entry(parent.as_raw_fd(), name)?;
+    mount_call(
+        Some(source),
+        &fsfd::proc_path(&target),
+        libc::MS_BIND | recursive,
+    )?;
+    // Reopen: the handle above still names the object under the new mount.
+    let mounted = fsfd::open_entry(parent.as_raw_fd(), name)?;
+    mount_call(
+        None,
+        &fsfd::proc_path(&mounted),
+        libc::MS_BIND | libc::MS_REMOUNT | flags,
+    )
+}
+
+fn private_block_node_owner_mode(uid: u32, gid: u32, read_only: bool) -> (u32, u32, u32) {
+    if read_only {
+        // Keep read-only device nodes root-owned so a VMM with a seccomp
+        // bypass cannot chmod /.devices/<n> writable (a ro bind mount does
+        // not block writes to a device node).
+        (0, gid, 0o440)
+    } else {
+        (uid, gid, 0o600)
+    }
+}
+
+/// A node of the jail's own for a host block device, so the host node's owner
+/// and mode never change.
+fn private_block_node(
+    root: &OwnedFd,
+    index: usize,
+    device: libc::dev_t,
+    mount: &Mount,
     uid: u32,
     gid: u32,
+) -> Result<OwnedFd> {
+    let directory = fsfd::mkdirs_beneath(root, Path::new(DEVICE_NODE_DIR))?;
+    let name = CString::new(index.to_string())?;
+    syscall_ok(unsafe {
+        libc::mknodat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::S_IFBLK | 0o600,
+            device,
+        )
+    })
+    .context("create private block device node")?;
+    let node = fsfd::open_entry(directory.as_raw_fd(), &name)?;
+    let (owner_uid, owner_gid, mode) = private_block_node_owner_mode(uid, gid, mount.read_only);
+    fsfd::chown(&node, owner_uid, owner_gid)?;
+    fsfd::chmod(&node, mode)?;
+    Ok(node)
+}
+
+// Artifacts private to this machine arrive from machined as root-owned 0600
+// files. A bind mount shares inode metadata with its source, so ownership is
+// granted only to sources the manifest declares private, and every entry is
+// checked before the first one is changed.
+fn grant_ownership(source: &OwnedFd, read_only: bool, uid: u32, gid: u32) -> Result<()> {
+    let mut entries = Vec::new();
+    collect_private_entries(
+        source.try_clone().context("duplicate source handle")?,
+        true,
+        uid,
+        &mut entries,
+    )?;
+    for (entry, is_directory) in entries {
+        fsfd::chown(&entry, uid, gid)?;
+        fsfd::chmod(&entry, artifact_mode(is_directory, read_only))?;
+    }
+    Ok(())
+}
+
+fn collect_private_entries(
+    handle: OwnedFd,
+    top: bool,
+    uid: u32,
+    entries: &mut Vec<(OwnedFd, bool)>,
 ) -> Result<()> {
+    let path = fsfd::proc_path(&handle);
+    let described = fs::read_link(&path).unwrap_or_else(|_| path.clone());
+    let st = fsfd::stat(&handle)?;
+    let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
+    syscall_ok(unsafe { libc::fstatfs(handle.as_raw_fd(), &mut filesystem) }).context("fstatfs")?;
+    // f_type and the magic constants differ in signedness between libcs.
+    #[allow(clippy::unnecessary_cast)]
+    let kernel_filesystem = [
+        libc::SYSFS_MAGIC as u64,
+        libc::PROC_SUPER_MAGIC as u64,
+        libc::CGROUP2_SUPER_MAGIC as u64,
+    ]
+    .contains(&(filesystem.f_type as u64));
+    if kernel_filesystem {
+        bail!(
+            "owned source is on a kernel filesystem: {}",
+            described.display()
+        );
+    }
+    if st.st_uid != 0 && st.st_uid != uid {
+        bail!(
+            "owned source belongs to another user: {}",
+            described.display()
+        );
+    }
+    let is_directory = match fsfd::kind(&st) {
+        libc::S_IFDIR => true,
+        libc::S_IFREG => false,
+        // Volume nodes machined created inside the machine's own directory.
+        libc::S_IFBLK if !top => false,
+        _ => bail!(
+            "owned source has a disallowed type: {}",
+            described.display()
+        ),
+    };
+    if !is_directory && st.st_nlink != 1 {
+        bail!(
+            "owned source is hard linked elsewhere: {}",
+            described.display()
+        );
+    }
     if is_directory {
-        for entry in fs::read_dir(destination)
-            .with_context(|| format!("read mounted directory {}", destination.display()))?
-        {
-            let entry = entry
-                .with_context(|| format!("read mounted directory {}", destination.display()))?;
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path)
-                .with_context(|| format!("stat mounted path {}", path.display()))?;
-            if metadata.file_type().is_symlink() {
-                bail!(
-                    "mounted artifact must not contain symlink: {}",
-                    path.display()
-                );
-            }
-            grant_vmm_access(&path, metadata.is_dir(), read_only, uid, gid)?;
+        for entry in fs::read_dir(&path).context("read owned directory")? {
+            let name = fsfd::c_name(&entry.context("read owned directory")?.file_name())?;
+            let child = fsfd::open_entry(handle.as_raw_fd(), &name)?;
+            collect_private_entries(child, false, uid, entries)?;
         }
     }
-    chown_path(destination, uid, gid)
-        .with_context(|| format!("chown mounted artifact {}", destination.display()))?;
-    let mode = artifact_mode(is_directory, read_only);
-    fs::set_permissions(destination, fs::Permissions::from_mode(mode))
-        .with_context(|| format!("chmod mounted artifact {}", destination.display()))
+    entries.push((handle, is_directory));
+    Ok(())
 }
 
 const fn artifact_mode(is_directory: bool, read_only: bool) -> u32 {
@@ -316,6 +495,7 @@ fn mount_call(source: Option<&Path>, destination: &Path, flags: libc::c_ulong) -
 #[cfg(test)]
 mod tests {
     use super::artifact_mode;
+    use super::private_block_node_owner_mode;
     use super::resolve_userfaultfd;
 
     #[test]
@@ -327,17 +507,24 @@ mod tests {
     }
 
     #[test]
+    fn read_only_private_block_node_stays_root_owned() {
+        assert_eq!(
+            private_block_node_owner_mode(2000, 3000, true),
+            (0, 3000, 0o440)
+        );
+        assert_eq!(
+            private_block_node_owner_mode(2000, 3000, false),
+            (2000, 3000, 0o600)
+        );
+    }
+
+    #[test]
     fn resolve_userfaultfd_is_optional_when_the_host_has_no_device() {
-        match resolve_userfaultfd() {
-            Ok(None) => {}
-            Ok(Some(device)) => {
-                assert_eq!(
-                    device.destination,
-                    std::path::PathBuf::from("dev/userfaultfd")
-                );
-                assert!(device.major > 0 || device.minor > 0);
-            }
-            Err(err) => panic!("resolve_userfaultfd: {err}"),
+        if let Some(device) = resolve_userfaultfd().unwrap() {
+            assert_eq!(
+                device.destination,
+                std::path::PathBuf::from("dev/userfaultfd")
+            );
         }
     }
 }

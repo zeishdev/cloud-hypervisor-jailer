@@ -3,9 +3,9 @@
 ## Standard CI
 
 Every push and pull request runs formatting, strict Clippy, unit tests, and a
-release build on native Linux amd64 and arm64 runners. These tests do not claim
-to validate KVM, mount namespaces, cgroup delegation, or privileged device
-creation.
+release build on native Linux amd64 and arm64 runners, then launches real jails
+as root with `examples/probe.rs` standing in for Cloud Hypervisor
+(`tests/privileged.rs`). These tests do not validate KVM or cgroup delegation.
 
 ## Privileged integration contract
 
