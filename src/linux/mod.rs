@@ -26,6 +26,7 @@ pub(crate) fn launch(manifest: &Manifest) -> Result<()> {
         .transpose()
         .context("open network namespace")?;
     let devices = jail::resolve_devices(manifest)?;
+    let base_devices = jail::base_devices();
     let userfaultfd = match manifest.userfaultfd {
         true => jail::resolve_userfaultfd()?,
         false => None,
@@ -41,7 +42,14 @@ pub(crate) fn launch(manifest: &Manifest) -> Result<()> {
     // effective capabilities needed for pivot_root and device setup.
     process::drop_capability_bounding_set()?;
     jail::pivot_into_jail(&manifest.root)?;
-    jail::create_device_nodes(manifest.uid, manifest.gid, &devices, userfaultfd.as_ref())?;
+    jail::create_device_nodes(
+        manifest.uid,
+        manifest.gid,
+        base_devices
+            .iter()
+            .chain(&devices)
+            .chain(userfaultfd.as_ref()),
+    )?;
     match netns {
         Some(netns) => process::join_network_namespace(netns.as_raw_fd())?,
         // Never leave the VMM in the host network namespace.
@@ -51,9 +59,7 @@ pub(crate) fn launch(manifest: &Manifest) -> Result<()> {
     if manifest.new_pid_namespace {
         let pid = process::enter_pid_namespace()?;
         if pid > 0 {
-            if let Some(lease) = &mut cgroup_lease {
-                lease.retain();
-            }
+            cgroup_lease.retain();
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -62,6 +68,11 @@ pub(crate) fn launch(manifest: &Manifest) -> Result<()> {
                 .context("write CH pid")?;
             return Ok(());
         }
+    }
+
+    // After the fork, so the mount belongs to the jail's PID namespace.
+    if manifest.procfs {
+        jail::mount_procfs()?;
     }
 
     process::drop_privileges(manifest.uid, manifest.gid)?;

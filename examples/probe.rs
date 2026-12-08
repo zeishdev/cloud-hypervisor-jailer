@@ -20,12 +20,31 @@ fn main() {
         "/dev/userfaultfd",
         "/dev/kvm",
         "/proc/self",
+        "/proc/sys",
         "/sys/kernel",
         "/old_root",
     ] {
         line(path, fs::symlink_metadata(path).is_ok().to_string());
     }
-    for path in ["/disks/owned", "/shared", "/dir/inner", "/block"] {
+    line(
+        "processes",
+        fs::read_dir("/proc")
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().parse::<u32>().is_ok())
+                    .count()
+            })
+            .unwrap_or(0)
+            .to_string(),
+    );
+    for path in [
+        "/disks/owned",
+        "/shared",
+        "/dir/inner",
+        "/block",
+        "/proc/self/pagemap",
+    ] {
         match fs::File::open(path) {
             Ok(file) => line(
                 &format!("read:{path}"),

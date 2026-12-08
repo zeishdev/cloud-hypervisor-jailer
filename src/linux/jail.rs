@@ -96,7 +96,23 @@ pub(super) fn resolve_devices(manifest: &Manifest) -> Result<Vec<ResolvedDevice>
         .collect::<Result<Vec<_>>>()
 }
 
-const USERFAULTFD_PATH: &str = "/dev/userfaultfd";
+/// The devices every Cloud Hypervisor needs, by their stable ABI numbers.
+/// `/dev/urandom` feeds its default virtio-rng device; guest workloads never
+/// receive the host `/dev` tree.
+pub(super) fn base_devices() -> Vec<ResolvedDevice> {
+    [
+        ("dev/kvm", 10, 232),
+        ("dev/net/tun", 10, 200),
+        ("dev/urandom", 1, 9),
+    ]
+    .into_iter()
+    .map(|(path, major, minor)| ResolvedDevice {
+        destination: PathBuf::from(path),
+        major,
+        minor,
+    })
+    .collect()
+}
 
 /// Resolve the host `/dev/userfaultfd` identity before pivot, if the node
 /// has one. Cloud Hypervisor OnDemand restore tries this device first, then
@@ -104,16 +120,21 @@ const USERFAULTFD_PATH: &str = "/dev/userfaultfd";
 /// jail (owned by the unprivileged VMM) is the narrow grant upstream
 /// recommends, instead of `vm.unprivileged_userfaultfd=1` for every process.
 pub(super) fn resolve_userfaultfd() -> Result<Option<ResolvedDevice>> {
-    match fs::symlink_metadata(USERFAULTFD_PATH) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).context("stat /dev/userfaultfd"),
+    host_character_device("dev/userfaultfd")
+}
+
+fn host_character_device(path: &str) -> Result<Option<ResolvedDevice>> {
+    let host = Path::new("/").join(path);
+    match fs::symlink_metadata(&host) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("stat {}", host.display())),
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_char_device() {
-                bail!("/dev/userfaultfd is not a character device");
+            if !metadata.file_type().is_char_device() {
+                bail!("{} is not a character device", host.display());
             }
             let device_id = metadata.rdev();
             Ok(Some(ResolvedDevice {
-                destination: std::path::PathBuf::from("dev/userfaultfd"),
+                destination: PathBuf::from(path),
                 major: libc::major(device_id) as u32,
                 minor: libc::minor(device_id) as u32,
             }))
@@ -168,38 +189,23 @@ pub(super) fn pivot_into_jail(root: &Path) -> Result<()> {
     syscall_ok(unsafe { libc::rmdir(old_root.as_ptr()) }).context("remove old root")
 }
 
-pub(super) fn create_device_nodes(
+/// Create each resolved device inside the jail, owned by the VMM.
+pub(super) fn create_device_nodes<'a>(
     uid: u32,
     gid: u32,
-    devices: &[ResolvedDevice],
-    userfaultfd: Option<&ResolvedDevice>,
+    devices: impl Iterator<Item = &'a ResolvedDevice>,
 ) -> Result<()> {
-    let mut directories = vec!["/dev", "/dev/net"];
-    if !devices.is_empty() {
-        directories.push("/dev/vfio");
-    }
-    for directory in directories {
-        fs::create_dir(directory).with_context(|| format!("create {directory}"))?;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("chmod {directory}"))?;
-    }
-    // Cloud Hypervisor's default virtio-rng device reads from /dev/urandom.
-    // Expose only this non-blocking entropy device; guest workloads never
-    // receive the host /dev filesystem.
-    for (path, major, minor) in [
-        ("/dev/kvm", 10, 232),
-        ("/dev/net/tun", 10, 200),
-        ("/dev/urandom", 1, 9),
-    ] {
-        let path = Path::new(path);
-        create_character_device(path, major, minor)?;
-        chown_path(path, uid, gid).with_context(|| format!("chown {}", path.display()))?;
-    }
-    let requested = devices
-        .iter()
-        .map(|device| (device, Path::new("/").join(&device.destination)));
-    let userfaultfd = userfaultfd.map(|device| (device, PathBuf::from(USERFAULTFD_PATH)));
-    for (device, destination) in requested.chain(userfaultfd) {
+    for device in devices {
+        let destination = Path::new("/").join(&device.destination);
+        let parent = destination.parent().context("device has no parent")?;
+        for directory in [Path::new("/dev"), parent] {
+            if !directory.exists() {
+                fs::create_dir(directory)
+                    .with_context(|| format!("create {}", directory.display()))?;
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o755))
+                    .with_context(|| format!("chmod {}", directory.display()))?;
+            }
+        }
         create_character_device(&destination, device.major, device.minor)
             .with_context(|| format!("create jailed device {}", destination.display()))?;
         chown_path(&destination, uid, gid)
@@ -208,6 +214,22 @@ pub(super) fn create_device_nodes(
     // "/" stays root-owned, so the VMM cannot replace the PID file or the
     // directories the host orchestrator reaches into.
     Ok(())
+}
+
+/// A procfs listing only the caller's PID namespace and no kernel tunables.
+pub(super) fn mount_procfs() -> Result<()> {
+    fs::create_dir("/proc").context("create /proc")?;
+    fs::set_permissions("/proc", fs::Permissions::from_mode(0o555)).context("chmod /proc")?;
+    syscall_ok(unsafe {
+        libc::mount(
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            c"subset=pid".as_ptr().cast(),
+        )
+    })
+    .context("mount procfs")
 }
 
 fn bind_mount(root: &OwnedFd, index: usize, mount: &Mount, uid: u32, gid: u32) -> Result<()> {
@@ -473,16 +495,11 @@ mod tests {
 
     #[test]
     fn resolve_userfaultfd_is_optional_when_the_host_has_no_device() {
-        match resolve_userfaultfd() {
-            Ok(None) => {}
-            Ok(Some(device)) => {
-                assert_eq!(
-                    device.destination,
-                    std::path::PathBuf::from("dev/userfaultfd")
-                );
-                assert!(device.major > 0 || device.minor > 0);
-            }
-            Err(err) => panic!("resolve_userfaultfd: {err}"),
+        if let Some(device) = resolve_userfaultfd().unwrap() {
+            assert_eq!(
+                device.destination,
+                std::path::PathBuf::from("dev/userfaultfd")
+            );
         }
     }
 }

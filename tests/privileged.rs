@@ -32,6 +32,12 @@ impl Jail {
         Self { dir }
     }
 
+    /// Unique per jail, so each gets its own cgroup.
+    fn id(&self) -> String {
+        let name = self.dir.path().file_name().unwrap().to_string_lossy();
+        name.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
@@ -48,9 +54,13 @@ impl Jail {
     }
 
     fn launch(&self, mounts: Value, userfaultfd: bool) -> Output {
-        let manifest = json!({
+        self.launch_with(mounts, json!({"userfaultfd": userfaultfd}))
+    }
+
+    fn launch_with(&self, mounts: Value, extra: Value) -> Output {
+        let mut manifest = json!({
             "version": 2,
-            "machine_id": "probe",
+            "machine_id": self.id(),
             "root": self.root(),
             "exec_file": self.path("cloud-hypervisor"),
             "uid": UID,
@@ -58,8 +68,14 @@ impl Jail {
             "new_pid_namespace": true,
             "api_socket": "run/ch.sock",
             "mounts": mounts,
-            "userfaultfd": userfaultfd,
+            "cgroup": {
+                "parent": "jailer-test",
+                "values": {"memory.max": "268435456", "pids.max": "64"},
+            },
         });
+        for (key, value) in extra.as_object().unwrap() {
+            manifest[key] = value.clone();
+        }
         let path = self.path("manifest.json");
         fs::write(&path, manifest.to_string()).unwrap();
         // The VMM inherits the launcher's output, so capture it in a file: a
@@ -270,4 +286,25 @@ fn refuses_a_symlink_source() {
     let output = jail.launch(json!([mount(&link, "in", true, "owned")]), false);
     assert_refused(output, "must not be a symlink");
     assert_eq!(identity(&canary).0, 0);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn mounts_a_procfs_of_its_own_only_on_request() {
+    let jail = Jail::new();
+    let output = jail.launch_with(json!([]), json!({"procfs": true}));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = jail.report();
+    assert_eq!(report["/proc/self"], "true", "{report:?}");
+    assert_eq!(
+        report["read:/proc/self/pagemap"],
+        UID.to_string(),
+        "{report:?}"
+    );
+    assert_eq!(report["/proc/sys"], "false", "{report:?}");
+    assert_eq!(report["processes"], "1", "{report:?}");
 }

@@ -27,7 +27,6 @@ pub(crate) struct Manifest {
     daemonize: bool,
     #[serde(default)]
     pub(crate) arguments: Vec<String>,
-    #[serde(default)]
     pub(crate) cgroup: Cgroup,
     #[serde(default)]
     pub(crate) resource_limits: ResourceLimits,
@@ -40,13 +39,19 @@ pub(crate) struct Manifest {
     #[serde(default)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) userfaultfd: bool,
+    /// Mount a procfs showing only the jail's own processes. Cloud Hypervisor
+    /// reads `/proc/self/pagemap` after a CopyOnWrite restore.
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) procfs: bool,
 }
 
 /// Jail-root directory holding the launcher's private block device nodes.
 pub(crate) const DEVICE_NODE_DIR: &str = ".devices";
 
-const RESERVED_DESTINATIONS: [&str; 5] = [
+const RESERVED_DESTINATIONS: [&str; 6] = [
     "dev",
+    "proc",
     DEVICE_NODE_DIR,
     "cloud-hypervisor",
     "cloud-hypervisor.pid",
@@ -66,12 +71,11 @@ pub(crate) enum Access {
     Host,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// Every jail runs in its own cgroup with bounded memory and tasks.
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Cgroup {
-    #[serde(default)]
-    pub(crate) parent: Option<SandboxPath>,
-    #[serde(default)]
+    pub(crate) parent: SandboxPath,
     pub(crate) values: BTreeMap<String, String>,
 }
 
@@ -83,6 +87,11 @@ pub(crate) struct ResourceLimits {
     #[serde(default)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) file_size: Option<u64>,
+    /// VFIO pins guest memory, which an unprivileged VMM may do only up to
+    /// this limit.
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) mem_lock: Option<u64>,
 }
 
 impl Default for ResourceLimits {
@@ -90,6 +99,7 @@ impl Default for ResourceLimits {
         Self {
             no_file: default_nofile_limit(),
             file_size: None,
+            mem_lock: None,
         }
     }
 }
@@ -167,6 +177,10 @@ pub(crate) enum ManifestError {
     InvalidNoFileLimit,
     #[error("cgroup property {0} is not an allow-listed cgroup v2 file")]
     InvalidCgroupProperty(String),
+    #[error("cgroup value {0} must be a finite limit")]
+    MissingCgroupLimit(&'static str),
+    #[error("procfs requires new_pid_namespace")]
+    ProcfsNeedsPIDNamespace,
     #[error("daemonize is unsupported: machined must supervise the CH process")]
     DaemonizeUnsupported,
     #[error("manifest arguments must not override CH seccomp")]
@@ -223,8 +237,19 @@ impl Manifest {
         {
             return Err(ManifestError::SeccompOverride);
         }
-        if let Some(parent) = &self.cgroup.parent {
-            validate_sandbox_path(parent)?;
+        validate_sandbox_path(&self.cgroup.parent)?;
+        for required in ["memory.max", "pids.max"] {
+            if self
+                .cgroup
+                .values
+                .get(required)
+                .is_none_or(|value| value.parse::<u64>().is_err())
+            {
+                return Err(ManifestError::MissingCgroupLimit(required));
+            }
+        }
+        if self.procfs && !self.new_pid_namespace {
+            return Err(ManifestError::ProcfsNeedsPIDNamespace);
         }
         for key in self.cgroup.values.keys() {
             if !matches!(
@@ -398,14 +423,18 @@ pub(crate) mod tests {
             daemonize: false,
             arguments: vec!["--api-socket".into(), "/run/ch.sock".into()],
             cgroup: Cgroup {
-                parent: Some(SandboxPath("depot/ch".into())),
-                values: BTreeMap::from([("memory.max".into(), "1073741824".into())]),
+                parent: SandboxPath("depot/ch".into()),
+                values: BTreeMap::from([
+                    ("memory.max".into(), "1073741824".into()),
+                    ("pids.max".into(), "64".into()),
+                ]),
             },
             resource_limits: ResourceLimits::default(),
             api_socket: SandboxPath("run/ch.sock".into()),
             mounts: vec![],
             devices: vec![],
             userfaultfd: false,
+            procfs: false,
         }
     }
 
@@ -604,6 +633,34 @@ pub(crate) mod tests {
         assert!(matches!(
             manifest.validate(),
             Err(ManifestError::UnsafeSandboxPath(_))
+        ));
+    }
+
+    #[test]
+    fn requires_finite_memory_and_task_limits() {
+        for key in ["memory.max", "pids.max"] {
+            let mut manifest = valid_manifest();
+            manifest.cgroup.values.insert(key.into(), "max".into());
+            assert!(matches!(
+                manifest.validate(),
+                Err(ManifestError::MissingCgroupLimit(_))
+            ));
+            manifest.cgroup.values.remove(key);
+            assert!(matches!(
+                manifest.validate(),
+                Err(ManifestError::MissingCgroupLimit(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn keeps_procfs_inside_a_pid_namespace() {
+        let mut manifest = valid_manifest();
+        manifest.procfs = true;
+        manifest.new_pid_namespace = false;
+        assert!(matches!(
+            manifest.validate(),
+            Err(ManifestError::ProcfsNeedsPIDNamespace)
         ));
     }
 }

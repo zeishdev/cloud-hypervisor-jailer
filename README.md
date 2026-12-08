@@ -24,13 +24,16 @@ On Linux, `launch` requires root and then:
   with `nosuid,noexec` (and `nodev` for single files);
 - joins the declared network namespace, or creates an empty one: the VMM never
   runs in the host network namespace;
-- configures the declared cgroup-v2 values and resource limits, with core
-  dumps disabled and `umask 0077`;
+- joins a per-machine cgroup under the required `cgroup.parent`, which must
+  carry finite `memory.max` and `pids.max`, and applies resource limits
+  (`mem_lock` for VFIO), with core dumps disabled and `umask 0077`;
 - creates jailed KVM, TUN and entropy device nodes, plus `/dev/userfaultfd`
   only when the manifest sets `userfaultfd`;
 - recreates only explicitly declared canonical VFIO control/group character
   devices, without bind-mounting host `/dev` or changing host device ownership;
-- creates a PID namespace when requested;
+- creates a PID namespace when requested, and with `procfs` mounts a
+  `subset=pid` procfs that lists only that namespace (Cloud Hypervisor needs
+  `/proc/self/pagemap` after a CopyOnWrite restore);
 - clears inherited environment and non-standard file descriptors;
 - drops the complete capability bounding set, sets `no_new_privs`, changes to
   a non-root UID/GID, and verifies the drop; and

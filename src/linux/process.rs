@@ -34,6 +34,9 @@ pub(super) fn apply_limits(limits: &ResourceLimits) -> Result<()> {
     if let Some(file_size) = limits.file_size {
         set_limit!(libc::RLIMIT_FSIZE, file_size)?;
     }
+    if let Some(mem_lock) = limits.mem_lock {
+        set_limit!(libc::RLIMIT_MEMLOCK, mem_lock)?;
+    }
     Ok(())
 }
 

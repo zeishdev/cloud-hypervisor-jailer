@@ -34,20 +34,12 @@ impl Drop for Lease {
     }
 }
 
-pub(super) fn setup(cgroup: &Cgroup, machine_id: &str) -> Result<Option<Lease>> {
-    if cgroup.values.is_empty() && cgroup.parent.is_none() {
-        return Ok(None);
-    }
+pub(super) fn setup(cgroup: &Cgroup, machine_id: &str) -> Result<Lease> {
     let root = Path::new(CGROUP_ROOT);
     if !root.join("cgroup.controllers").is_file() {
         bail!("cgroup v2 unified hierarchy is unavailable at {CGROUP_ROOT}");
     }
-    let parent = cgroup
-        .parent
-        .as_ref()
-        .map(|path| path.0.as_path())
-        .unwrap_or_else(|| Path::new("cloud-hypervisor"));
-    let parent_path = root.join(parent);
+    let parent_path = root.join(&cgroup.parent.0);
     let path = parent_path.join(machine_id);
     fs::create_dir_all(&path).with_context(|| format!("create cgroup {}", path.display()))?;
     let lease = Lease {
@@ -68,7 +60,7 @@ pub(super) fn setup(cgroup: &Cgroup, machine_id: &str) -> Result<Option<Lease>> 
         format!("{}\n", std::process::id()),
     )
     .context("join cgroup")?;
-    Ok(Some(lease))
+    Ok(lease)
 }
 
 fn requested_controllers(values: &BTreeMap<String, String>) -> Result<BTreeSet<&str>> {

@@ -64,7 +64,5 @@ Intentional differences:
 
 ## Remaining hardening work
 
-Not covered yet: no user namespace around the VMM, no `RLIMIT_NPROC` or
-`RLIMIT_MEMLOCK` policy (the orchestrator sets `pids.max` and `memory.max`),
-and controller delegation writes `cgroup.subtree_control` from the cgroup root
+Not covered yet: no user namespace around the VMM, and controller delegation writes `cgroup.subtree_control` from the cgroup root
 down without regard to systemd. VFIO passthrough has not run on hardware.
