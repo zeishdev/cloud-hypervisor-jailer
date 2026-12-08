@@ -1,6 +1,6 @@
 [package]
 name = "cloud-hypervisor-jailer"
-version = "0.1.11"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Cloud Hypervisor sandbox launcher for Depot"
@@ -16,3 +16,4 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.15"
+serde_json = "1.0"

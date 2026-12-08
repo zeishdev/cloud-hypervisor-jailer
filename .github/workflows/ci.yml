@@ -28,4 +28,13 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo test --all-features --locked
+      - name: root-launched jail tests
+        run: |
+          cargo build --locked --example probe --target ${{ matrix.target }}
+          test -e /dev/loop0 || sudo mknod /dev/loop0 b 7 0
+          JAILER_PROBE="$PWD/target/${{ matrix.target }}/debug/examples/probe" \
+            cargo test --locked --test privileged --no-run
+          bin=$(find target/debug/deps -name 'privileged-*' -type f -executable | head -1)
+          sudo JAILER_PROBE="$PWD/target/${{ matrix.target }}/debug/examples/probe" \
+            "$bin" --ignored --test-threads=1
       - run: cargo build --release --locked --target ${{ matrix.target }}

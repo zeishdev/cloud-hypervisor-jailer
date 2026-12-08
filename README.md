@@ -18,20 +18,38 @@ allow-list, resource limits, and mount destinations.
 
 On Linux, `launch` requires root and then:
 
-- creates a private mount namespace and pivots into the sandbox root;
-- mounts only declared non-symlink sources;
-- joins a pre-created network namespace when requested;
-- configures the declared cgroup-v2 values and resource limits;
-- creates jailed KVM, TUN, entropy, and (when the host has it) userfaultfd
-  device nodes so Cloud Hypervisor OnDemand restore can create a uffd without
-  `vm.unprivileged_userfaultfd=1`;
+- creates a new jail root (an existing one is refused), and private mount,
+  IPC and UTS namespaces, then pivots into the root;
+- mounts only declared non-symlink sources, resolved through file descriptors,
+  with `nosuid,noexec` (and `nodev` for single files);
+- joins the declared network namespace, or creates an empty one: the VMM never
+  runs in the host network namespace;
+- configures the declared cgroup-v2 values and resource limits, with core
+  dumps disabled and `umask 0077`;
+- creates jailed KVM, TUN and entropy device nodes, plus `/dev/userfaultfd`
+  only when the manifest sets `userfaultfd`;
 - recreates only explicitly declared canonical VFIO control/group character
   devices, without bind-mounting host `/dev` or changing host device ownership;
 - creates a PID namespace when requested;
 - clears inherited environment and non-standard file descriptors;
-- drops the complete capability bounding set, sets `no_new_privs`, and changes
-  to a non-root UID/GID; and
+- drops the complete capability bounding set, sets `no_new_privs`, changes to
+  a non-root UID/GID, and verifies the drop; and
 - execs Cloud Hypervisor with `--seccomp true` forced on.
+
+The jail root stays root-owned. The VMM can write only the API socket's
+directory and the writable mounts.
+
+### Mount access
+
+Every mount declares how the VMM identity gets access to its source:
+
+| `access` | Source | Effect on the host inode |
+| --- | --- | --- |
+| `owned` | regular file or directory private to this machine | chowned and chmodded. Refused, before anything changes, if an entry is hard linked, a symlink or special file, owned by another user, or on a kernel filesystem. Block nodes inside a directory are allowed. |
+| `shared` | file, directory or block device used elsewhere too; read-only | none. Files are idmapped to the VMM identity (needs a filesystem with idmapped mount support, such as ext4, XFS or btrfs); block devices get a private node in the jail. |
+| `host` | PCI sysfs directory under `/sys/bus/pci/devices`; read-only | none |
+
+Linux 5.19 or newer is required.
 
 ```mermaid
 flowchart LR
@@ -82,7 +100,7 @@ cargo test --locked
 ```
 
 Release tags publish Linux amd64 and arm64 musl binaries, each with a SHA-256
-checksum, on GitHub Releases.
+checksum, as GitHub pre-releases. Promote a release after it has run on KVM.
 
 ## Manifest
 
@@ -108,10 +126,9 @@ destination remapping, duplicate nodes, and mounts over `dev/` are rejected.
 
 ## Status
 
-The launcher is tested for manifest validation and compiled/tested on native
-amd64 and arm64 Linux CI runners. Privileged integration validation is defined
-in [docs/testing.md](docs/testing.md) and runs only on an explicitly selected
-self-hosted KVM runner.
+CI runs unit tests and root-launched jail tests with a stand-in VMM on native
+amd64 and arm64 runners. Validation with Cloud Hypervisor and KVM is manual;
+see [docs/testing.md](docs/testing.md).
 
 The detailed module and upstream-comparison rationale is in
 [ARCHITECTURE.md](ARCHITECTURE.md).

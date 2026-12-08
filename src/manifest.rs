@@ -35,6 +35,35 @@ pub(crate) struct Manifest {
     pub(crate) mounts: Vec<Mount>,
     #[serde(default)]
     pub(crate) devices: Vec<Device>,
+    /// Recreate `/dev/userfaultfd` in the jail. Only demand-paged restores
+    /// need it.
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) userfaultfd: bool,
+}
+
+/// Jail-root directory holding the launcher's private block device nodes.
+pub(crate) const DEVICE_NODE_DIR: &str = ".devices";
+
+const RESERVED_DESTINATIONS: [&str; 5] = [
+    "dev",
+    DEVICE_NODE_DIR,
+    "cloud-hypervisor",
+    "cloud-hypervisor.pid",
+    "old_root",
+];
+
+/// How the VMM identity is given access to a mount source.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Access {
+    /// Private to this machine: the source is chowned to the VMM identity.
+    Owned,
+    /// Used elsewhere too: the source is never modified. Files are idmapped
+    /// and block devices get a private node. Read-only.
+    Shared,
+    /// PCI sysfs directories: mounted with whatever access the host grants.
+    Host,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -76,6 +105,8 @@ pub(crate) struct Mount {
     pub(crate) destination: SandboxPath,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) read_only: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) access: Access,
 }
 
 /// A host device that may be recreated inside the jail.
@@ -116,8 +147,12 @@ pub(crate) enum ManifestError {
     SourceNotAbsolute(String),
     #[error("duplicate sandbox destination {0}")]
     DuplicateDestination(String),
-    #[error("mount destination {0} overlaps the jailer's reserved device tree")]
+    #[error("mount destination {0} overlaps a path reserved by the jailer")]
     ReservedMountDestination(String),
+    #[error("mount {0} must be read-only unless the machine owns its source")]
+    WritableUnownedMount(String),
+    #[error("host access is only for PCI sysfs directories, not {0}")]
+    InvalidHostMount(String),
     #[error("device source {0} is not an allow-listed VFIO path")]
     InvalidDeviceSource(String),
     #[error("VFIO device destination must match its source: {0}")]
@@ -140,7 +175,7 @@ pub(crate) enum ManifestError {
 
 impl Manifest {
     pub(crate) fn validate(&self) -> Result<(), ManifestError> {
-        if self.version != 1 {
+        if self.version != 2 {
             return Err(ManifestError::UnsupportedVersion(self.version));
         }
         if self.machine_id.is_empty()
@@ -207,6 +242,18 @@ impl Manifest {
             }
         }
         validate_sandbox_path(&self.api_socket)?;
+        // The socket directory is handed to the VMM; it cannot be the root.
+        if self
+            .api_socket
+            .0
+            .parent()
+            .is_none_or(|parent| parent.as_os_str().is_empty())
+            || is_reserved(&self.api_socket)
+        {
+            return Err(ManifestError::UnsafeSandboxPath(
+                self.api_socket.0.display().to_string(),
+            ));
+        }
 
         let mut destinations = HashSet::new();
         for mount in &self.mounts {
@@ -217,11 +264,19 @@ impl Manifest {
             }
             validate_sandbox_path(&mount.destination)?;
             let destination = mount.destination.0.display().to_string();
-            if mount.destination.0.starts_with("dev") {
+            if is_reserved(&mount.destination) {
                 return Err(ManifestError::ReservedMountDestination(destination));
             }
             if !destinations.insert(destination.clone()) {
                 return Err(ManifestError::DuplicateDestination(destination));
+            }
+            if mount.access != Access::Owned && !mount.read_only {
+                return Err(ManifestError::WritableUnownedMount(destination));
+            }
+            if mount.access == Access::Host && !mount.source.starts_with("/sys/bus/pci/devices") {
+                return Err(ManifestError::InvalidHostMount(
+                    mount.source.display().to_string(),
+                ));
             }
         }
         if self.devices.len() > 65 {
@@ -260,6 +315,12 @@ impl Manifest {
         }
         Ok(())
     }
+}
+
+fn is_reserved(path: &SandboxPath) -> bool {
+    RESERVED_DESTINATIONS
+        .iter()
+        .any(|reserved| path.0.starts_with(reserved))
 }
 
 fn validate_vfio_source(path: &std::path::Path) -> Result<&std::path::Path, ManifestError> {
@@ -326,7 +387,7 @@ pub(crate) mod tests {
 
     pub(crate) fn valid_manifest() -> Manifest {
         Manifest {
-            version: 1,
+            version: 2,
             machine_id: "machine-1".into(),
             root: "/var/lib/machined/ch/cloud-hypervisor/machine_1/root".into(),
             exec_file: "/usr/bin/cloud-hypervisor".into(),
@@ -344,6 +405,7 @@ pub(crate) mod tests {
             api_socket: SandboxPath("run/ch.sock".into()),
             mounts: vec![],
             devices: vec![],
+            userfaultfd: false,
         }
     }
 
@@ -475,10 +537,73 @@ pub(crate) mod tests {
             source: "/var/lib/machined/device-shadow".into(),
             destination: SandboxPath("dev/vfio".into()),
             read_only: false,
+            access: Access::Owned,
         }];
         assert!(matches!(
             manifest.validate(),
             Err(ManifestError::ReservedMountDestination(_))
+        ));
+    }
+
+    fn mount(source: &str, destination: &str, read_only: bool, access: Access) -> Mount {
+        Mount {
+            source: source.into(),
+            destination: SandboxPath(destination.into()),
+            read_only,
+            access,
+        }
+    }
+
+    #[test]
+    fn rejects_writable_access_to_sources_the_machine_does_not_own() {
+        for access in [Access::Shared, Access::Host] {
+            let mut manifest = valid_manifest();
+            manifest.mounts = vec![mount("/srv/memory", "restore/memory", false, access)];
+            assert!(matches!(
+                manifest.validate(),
+                Err(ManifestError::WritableUnownedMount(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn restricts_host_access_to_pci_sysfs() {
+        let mut manifest = valid_manifest();
+        manifest.mounts = vec![mount("/etc/shadow", "shadow", true, Access::Host)];
+        assert!(matches!(
+            manifest.validate(),
+            Err(ManifestError::InvalidHostMount(_))
+        ));
+    }
+
+    #[test]
+    fn requires_an_access_mode_and_the_current_version() {
+        let json = r#"{"source":"/a","destination":"a","read_only":true}"#;
+        assert!(serde_json::from_str::<Mount>(json).is_err());
+
+        let mut manifest = valid_manifest();
+        manifest.version = 1;
+        assert!(matches!(
+            manifest.validate(),
+            Err(ManifestError::UnsupportedVersion(1))
+        ));
+    }
+
+    #[test]
+    fn rejects_reserved_destinations_and_a_socket_in_the_root() {
+        for destination in ["cloud-hypervisor", "cloud-hypervisor.pid", ".devices/0"] {
+            let mut manifest = valid_manifest();
+            manifest.mounts = vec![mount("/srv/a", destination, true, Access::Owned)];
+            assert!(matches!(
+                manifest.validate(),
+                Err(ManifestError::ReservedMountDestination(_))
+            ));
+        }
+        let mut manifest = valid_manifest();
+        manifest.api_socket = SandboxPath("ch.sock".into());
+        assert!(matches!(
+            manifest.validate(),
+            Err(ManifestError::UnsafeSandboxPath(_))
         ));
     }
 }
