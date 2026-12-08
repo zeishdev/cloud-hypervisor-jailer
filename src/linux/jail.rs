@@ -330,6 +330,17 @@ fn bind(
     )
 }
 
+fn private_block_node_owner_mode(uid: u32, gid: u32, read_only: bool) -> (u32, u32, u32) {
+    if read_only {
+        // Keep read-only device nodes root-owned so a VMM with a seccomp
+        // bypass cannot chmod /.devices/<n> writable (a ro bind mount does
+        // not block writes to a device node).
+        (0, gid, 0o440)
+    } else {
+        (uid, gid, 0o600)
+    }
+}
+
 /// A node of the jail's own for a host block device, so the host node's owner
 /// and mode never change.
 fn private_block_node(
@@ -352,8 +363,9 @@ fn private_block_node(
     })
     .context("create private block device node")?;
     let node = fsfd::open_entry(directory.as_raw_fd(), &name)?;
-    fsfd::chmod(&node, artifact_mode(false, mount.read_only))?;
-    fsfd::chown(&node, uid, gid)?;
+    let (owner_uid, owner_gid, mode) = private_block_node_owner_mode(uid, gid, mount.read_only);
+    fsfd::chown(&node, owner_uid, owner_gid)?;
+    fsfd::chmod(&node, mode)?;
     Ok(node)
 }
 
@@ -483,6 +495,7 @@ fn mount_call(source: Option<&Path>, destination: &Path, flags: libc::c_ulong) -
 #[cfg(test)]
 mod tests {
     use super::artifact_mode;
+    use super::private_block_node_owner_mode;
     use super::resolve_userfaultfd;
 
     #[test]
@@ -491,6 +504,18 @@ mod tests {
         assert_eq!(artifact_mode(false, false), 0o600);
         assert_eq!(artifact_mode(true, true), 0o500);
         assert_eq!(artifact_mode(true, false), 0o700);
+    }
+
+    #[test]
+    fn read_only_private_block_node_stays_root_owned() {
+        assert_eq!(
+            private_block_node_owner_mode(2000, 3000, true),
+            (0, 3000, 0o440)
+        );
+        assert_eq!(
+            private_block_node_owner_mode(2000, 3000, false),
+            (2000, 3000, 0o600)
+        );
     }
 
     #[test]

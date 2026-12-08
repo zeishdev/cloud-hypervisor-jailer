@@ -84,6 +84,7 @@ pub(super) fn bind(source: RawFd, target: RawFd, uid: Mapping, gid: Mapping) -> 
 fn user_namespace(uid: Mapping, gid: Mapping) -> Result<File> {
     let mut ready = [0_i32; 2];
     syscall_ok(unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) }).context("pipe")?;
+    let parent_pid = unsafe { libc::getpid() };
     // SAFETY: the launcher is single threaded; the child only makes syscalls.
     let child = unsafe { libc::fork() };
     if child < 0 {
@@ -95,6 +96,11 @@ fn user_namespace(uid: Mapping, gid: Mapping) -> Result<File> {
     if child == 0 {
         unsafe {
             libc::close(ready[0]);
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+                || libc::getppid() != parent_pid
+            {
+                libc::_exit(1);
+            }
             let status = u8::from(libc::unshare(libc::CLONE_NEWUSER) != 0);
             libc::write(ready[1], (&status as *const u8).cast(), 1);
             libc::pause();
