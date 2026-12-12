@@ -38,6 +38,14 @@ fn main() {
             .unwrap_or(0)
             .to_string(),
     );
+    line(
+        "proc-directory-error",
+        fs::read_dir("/proc")
+            .err()
+            .and_then(|error| error.raw_os_error())
+            .unwrap_or_default()
+            .to_string(),
+    );
     for path in [
         "/disks/owned",
         "/shared",

@@ -308,3 +308,31 @@ fn mounts_a_procfs_of_its_own_only_on_request() {
     assert_eq!(report["/proc/sys"], "false", "{report:?}");
     assert_eq!(report["processes"], "1", "{report:?}");
 }
+
+#[test]
+#[ignore = "needs root and Landlock ABI 3"]
+fn landlock_is_inherited_by_the_execed_vmm() {
+    let jail = Jail::new();
+    let owned = jail.file("owned");
+    let shared = jail.file("shared");
+    let output = jail.launch_with(
+        json!([
+            mount(&owned, "disks/owned", false, "owned"),
+            mount(&shared, "shared", true, "shared"),
+        ]),
+        json!({"landlock": true, "procfs": true}),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = jail.report();
+    let uid = UID.to_string();
+    assert_eq!(report["read:/disks/owned"], uid);
+    assert_eq!(report["read:/shared"], uid);
+    assert_eq!(report["write:/disks/owned"], "true");
+    assert_eq!(report["write:/shared"], "false");
+    assert_eq!(report["read:/proc/self/pagemap"], uid);
+    assert_eq!(report["proc-directory-error"], libc::EACCES.to_string());
+}

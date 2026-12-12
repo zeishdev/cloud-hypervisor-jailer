@@ -84,6 +84,12 @@ pub(super) struct ResolvedDevice {
     minor: u32,
 }
 
+impl ResolvedDevice {
+    pub(super) fn destination(&self) -> &Path {
+        &self.destination
+    }
+}
+
 /// Resolve the device identity while the host `/dev` tree is still visible.
 /// Manifest validation has already constrained every path to canonical VFIO
 /// names; this second check proves each selected entry is a real character

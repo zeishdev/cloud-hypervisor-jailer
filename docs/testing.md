@@ -34,3 +34,12 @@ release used by the consuming orchestrator:
 The workflow is deliberately manual until a hardened dedicated runner exists.
 Never run it on a shared developer host or a runner that also contains tenant
 workloads.
+
+### Landlock
+
+The optional manifest field `landlock: true` requires an ABI 3 filesystem
+ruleset before the VMM is executed. Exercise it on a Linux host with the
+Landlock LSM enabled. The privileged probe checks inherited enforcement,
+writes to a private disk, read-only shared storage, and access to the
+VMM process pagemap without listing the procfs root. The unit test also
+checks a denied write against a regular file that Unix permissions allow.
