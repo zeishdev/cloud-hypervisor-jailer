@@ -83,10 +83,30 @@ fn enforce(rules: RulesetCreated) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, thread};
+    use std::{fs, io, ptr, thread};
 
     #[test]
     fn filesystem_rules_block_unlisted_reads_and_read_only_writes() -> Result<()> {
+        const QUERY_VERSION: libc::c_uint = 1;
+        // SAFETY: The version query requires a null attribute pointer and a
+        // zero size. It only reads the supported Landlock ABI number.
+        let abi = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                ptr::null::<libc::c_void>(),
+                0_usize,
+                QUERY_VERSION,
+            )
+        };
+        if abi < 0 {
+            let error = io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+                return Err(error).context("query Landlock ABI");
+            }
+        }
+        if abi < 3 {
+            return Ok(());
+        }
         let dir = tempfile::tempdir()?;
         let read_only = dir.path().join("read-only");
         let writable = dir.path().join("writable");
