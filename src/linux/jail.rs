@@ -296,6 +296,23 @@ fn bind_mount(root: &OwnedFd, index: usize, mount: &Mount, uid: u32, gid: u32) -
             let node = private_block_node(root, index, source_stat.st_rdev, mount, uid, gid)?;
             bind(&fsfd::proc_path(&node), &parent, &name, false, flags)
         }
+        (Access::PublicRead, libc::S_IFREG) => {
+            // The file is mounted untouched, so it must already be safe for
+            // an unprivileged reader and impossible for the VMM to change.
+            if source_stat.st_uid != 0
+                || source_stat.st_mode & 0o022 != 0
+                || source_stat.st_mode & 0o004 == 0
+            {
+                bail!("public_read source must be root-owned, world-readable and not group or world writable");
+            }
+            bind(
+                &fsfd::proc_path(&source),
+                &parent,
+                &name,
+                false,
+                flags | libc::MS_NODEV,
+            )
+        }
         (Access::Host, libc::S_IFREG | libc::S_IFDIR) => bind(
             &fsfd::proc_path(&source),
             &parent,

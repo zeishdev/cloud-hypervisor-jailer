@@ -50,6 +50,7 @@ Every mount declares how the VMM identity gets access to its source:
 | --- | --- | --- |
 | `owned` | regular file or directory private to this machine | chowned and chmodded. Refused, before anything changes, if an entry is hard linked, a symlink or special file, owned by another user, or on a kernel filesystem. Block nodes inside a directory are allowed. |
 | `shared` | file, directory or block device used elsewhere too; read-only | none. Files are idmapped to the VMM identity (needs a filesystem with idmapped mount support, such as ext4, XFS or btrfs); block devices get a private node in the jail. |
+| `public_read` | regular file that is already root-owned, world-readable and not group/world writable; read-only | none. Bind-mounted as is (no chown, no idmap), so it needs no user namespace and every VM maps the same inode. |
 | `host` | PCI sysfs directory under `/sys/bus/pci/devices`; read-only | none |
 
 Linux 5.19 or newer is required.

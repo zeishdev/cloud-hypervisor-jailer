@@ -69,6 +69,11 @@ pub(crate) enum Access {
     Shared,
     /// PCI sysfs directories: mounted with whatever access the host grants.
     Host,
+    /// A regular file that is already root-owned and world-readable (for
+    /// example a read-only root image shared by many VMs). It is bind-mounted
+    /// read-only exactly as it is: no chown, no idmap, so it needs neither a
+    /// user namespace nor a private copy, and every VM maps the same inode.
+    PublicRead,
 }
 
 /// Every jail runs in its own cgroup with bounded memory and tasks.
@@ -585,7 +590,7 @@ pub(crate) mod tests {
 
     #[test]
     fn rejects_writable_access_to_sources_the_machine_does_not_own() {
-        for access in [Access::Shared, Access::Host] {
+        for access in [Access::Shared, Access::Host, Access::PublicRead] {
             let mut manifest = valid_manifest();
             manifest.mounts = vec![mount("/srv/memory", "restore/memory", false, access)];
             assert!(matches!(
@@ -593,6 +598,13 @@ pub(crate) mod tests {
                 Err(ManifestError::WritableUnownedMount(_))
             ));
         }
+    }
+
+    #[test]
+    fn parses_public_read_access() {
+        let json = r#"{"source":"/a","destination":"a","read_only":true,"access":"public_read"}"#;
+        let mount: Mount = serde_json::from_str(json).unwrap();
+        assert_eq!(mount.access, Access::PublicRead);
     }
 
     #[test]
