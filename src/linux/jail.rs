@@ -299,11 +299,15 @@ fn bind_mount(root: &OwnedFd, index: usize, mount: &Mount, uid: u32, gid: u32) -
         (Access::PublicRead, libc::S_IFREG) => {
             // The file is mounted untouched, so it must already be safe for
             // an unprivileged reader and impossible for the VMM to change.
-            if source_stat.st_uid != 0
-                || source_stat.st_mode & 0o022 != 0
-                || source_stat.st_mode & 0o004 == 0
-            {
-                bail!("public_read source must be root-owned, world-readable and not group or world writable");
+            if !public_read_source_ok(
+                source_stat.st_uid,
+                source_stat.st_gid,
+                source_stat.st_mode,
+                gid,
+            ) {
+                bail!(
+                    "public_read source must be root-owned, readable by the VMM identity (other-read, and group-read when its group is the VMM gid) and not group or world writable"
+                );
             }
             bind(
                 &fsfd::proc_path(&source),
@@ -322,6 +326,16 @@ fn bind_mount(root: &OwnedFd, index: usize, mount: &Mount, uid: u32, gid: u32) -
         ),
         _ => bail!("source file type is not allowed for this access mode"),
     }
+}
+
+/// Whether an unprivileged VMM running as `vmm_gid` can read a root-owned file
+/// through plain mode bits. Linux applies the group bits, not other-read, when
+/// the file's group is the caller's group.
+fn public_read_source_ok(st_uid: u32, st_gid: u32, st_mode: u32, vmm_gid: u32) -> bool {
+    if st_uid != 0 || st_mode & 0o022 != 0 || st_mode & 0o004 == 0 {
+        return false;
+    }
+    st_gid != vmm_gid || st_mode & 0o040 != 0
 }
 
 fn bind(
@@ -543,5 +557,21 @@ mod tests {
                 std::path::PathBuf::from("dev/userfaultfd")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod public_read_tests {
+    use super::public_read_source_ok;
+
+    #[test]
+    fn requires_the_bit_that_applies_to_the_vmm_group() {
+        assert!(public_read_source_ok(0, 0, 0o644, 300_001));
+        assert!(public_read_source_ok(0, 300_001, 0o644, 300_001));
+        assert!(!public_read_source_ok(0, 300_001, 0o604, 300_001));
+        assert!(public_read_source_ok(0, 0, 0o604, 300_001));
+        assert!(!public_read_source_ok(0, 0, 0o640, 300_001));
+        assert!(!public_read_source_ok(1000, 0, 0o644, 300_001));
+        assert!(!public_read_source_ok(0, 0, 0o664, 300_001));
     }
 }
