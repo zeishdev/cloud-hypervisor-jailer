@@ -4,6 +4,7 @@ mod cgroup;
 mod fsfd;
 mod idmap;
 mod jail;
+mod landlock;
 mod process;
 mod util;
 
@@ -78,5 +79,13 @@ pub(crate) fn launch(manifest: &Manifest) -> Result<()> {
     process::drop_privileges(manifest.uid, manifest.gid)?;
     process::verify_privileges_dropped(manifest.uid, manifest.gid)?;
     process::sanitize_process()?;
+    if manifest.landlock {
+        let device_paths = base_devices
+            .iter()
+            .chain(&devices)
+            .chain(userfaultfd.as_ref())
+            .map(jail::ResolvedDevice::destination);
+        landlock::restrict(manifest, device_paths)?;
+    }
     process::exec_cloud_hypervisor(&manifest.arguments)
 }

@@ -44,6 +44,10 @@ pub(crate) struct Manifest {
     #[serde(default)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) procfs: bool,
+    /// Require a filesystem allowlist before executing the VMM.
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) landlock: bool,
 }
 
 /// Jail-root directory holding the launcher's private block device nodes.
@@ -440,6 +444,7 @@ pub(crate) mod tests {
             devices: vec![],
             userfaultfd: false,
             procfs: false,
+            landlock: false,
         }
     }
 
